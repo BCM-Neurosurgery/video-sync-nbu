@@ -22,6 +22,8 @@ import sys
 import time
 from pathlib import Path
 
+from scripts.utility.ffutil import detect_h264_encoder, h264_encode_args
+
 log = logging.getLogger(__name__)
 
 
@@ -35,23 +37,24 @@ def _reencode(src: Path, dst: Path) -> subprocess.CompletedProcess:
     (~39.58) so ffmpeg interprets the input as 30 FPS.  This keeps all
     frames and produces the correct (longer) real-time duration instead
     of dropping ~24 % of frames to match the original wrong duration.
+
+    Encoder settings come from ``h264_encode_args()`` (NVENC ``-cq`` with
+    ``-b:v 0``).  Without a quality setting, h264_nvenc falls back to a
+    2 Mb/s target bitrate regardless of scene content.
     """
+    hwaccel = ["-hwaccel", "cuda"] if detect_h264_encoder() == "h264_nvenc" else []
     return subprocess.run(
         [
             "ffmpeg",
             "-y",
             "-loglevel",
             "warning",
-            "-hwaccel",
-            "cuda",
+            *hwaccel,
             "-r",
             "30",
             "-i",
             str(src),
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p4",
+            *h264_encode_args(),
             str(dst),
         ],
         check=True,
