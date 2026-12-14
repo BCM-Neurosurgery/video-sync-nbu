@@ -22,10 +22,26 @@ import sys
 import time
 from pathlib import Path
 
+from scripts.utility.ffutil import detect_h264_encoder
+
 log = logging.getLogger(__name__)
 
 
 # ── ffmpeg commands ──────────────────────────────────────────────────
+
+
+def _encode_args() -> list[str]:
+    """Encoder args matching the FLIR recorder (MultiCameraTracking encoder_worker.py).
+
+    NVENC ``-rc vbr -cq 24 -b:v 0`` (libx264 ``-crf 18`` without NVENC), yuv420p,
+    and a keyframe every 30 frames (1 s at 30 FPS).  Without ``-cq``/``-b:v 0``,
+    h264_nvenc falls back to a 2 Mb/s target bitrate.
+    """
+    if detect_h264_encoder() == "h264_nvenc":
+        codec = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "24", "-b:v", "0"]
+    else:
+        codec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+    return [*codec, "-pix_fmt", "yuv420p", "-g", "30"]
 
 
 def _reencode(src: Path, dst: Path) -> subprocess.CompletedProcess:
@@ -35,23 +51,22 @@ def _reencode(src: Path, dst: Path) -> subprocess.CompletedProcess:
     (~39.58) so ffmpeg interprets the input as 30 FPS.  This keeps all
     frames and produces the correct (longer) real-time duration instead
     of dropping ~24 % of frames to match the original wrong duration.
+
+    Encoder settings come from ``_encode_args()``, which matches the recorder.
     """
+    hwaccel = ["-hwaccel", "cuda"] if detect_h264_encoder() == "h264_nvenc" else []
     return subprocess.run(
         [
             "ffmpeg",
             "-y",
             "-loglevel",
             "warning",
-            "-hwaccel",
-            "cuda",
+            *hwaccel,
             "-r",
             "30",
             "-i",
             str(src),
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p4",
+            *_encode_args(),
             str(dst),
         ],
         check=True,
