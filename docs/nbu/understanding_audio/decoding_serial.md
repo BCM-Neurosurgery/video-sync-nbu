@@ -1,143 +1,98 @@
-# Decoding Serial from Audio — NBU Lounge Example
+# Decoding the serial from audio
 
-This decoder extracts serials sent from Arduino embedded in a dedicated serial audio track.
+The sync box sends each video frame's ID as serial data on one audio channel. `serial_channel` in `scripts/sites.py` says which channel. `scripts/decode/wavfileparser.py` reads the IDs back out, and `parse_counts` writes one CSV row per frame.
 
-> Example clip: recorded in **`nbu_lounge`** (source: `TRBD002_08062025-03.mp3`, path on Elias: `/mnt/datalake/data/TRBD-53761/TRBD002/NBU/2025-08-07/audio/lounge/TRBD002_08062025-03.mp3`, clipped with a 1-second window and converted to WAV for plotting).
+## The signal
 
----
+- 9600 baud, 8N1: one start bit, 8 data bits, one stop bit. The line idles high.
+- 5 bytes per video frame, about 29.5 frames per second.
+- Each byte carries 7 bits of the frame ID in its low 7 bits. Byte 1 holds the lowest 7 bits, and bits arrive LSB first.
+- At 44.1 kHz one bit lasts 44100 / 9600 = 4.59 samples, so one byte lasts about 46 samples. In the recordings, consecutive start bits are 46 to 48 samples apart.
+- Between frames the line stays high for about 1270 samples.
 
-## Why we flip the entire sequence first (the key idea)
+Raw serial audio, then the same audio normalized to [0, 1] and thresholded at 0.5:
 
-Detecting a reliable **start-of-block** is easier if we conceptually "look from the end." Empirically, when scanning backward on the original stream, the **drop to `0`** marks the block start (payload comes first, then padding).
+![Raw serial audio](../../assets/serial/step01_raw.png)
 
-To keep the scan simple, we **globally flip** the binary stream once, scan forward in that flipped space, then map indices and ID order back to the original timeline.
+![Normalized, with threshold](../../assets/serial/step02_normalized.png)
 
-Per-window flips (if enabled by the site preset) are only to ensure each sampled byte is read **MSB → LSB**.
+![Binarized](../../assets/serial/step03_binary_preflip.png)
 
----
+## How `decode_uart` reads it
 
-## High-level algorithm (pseudocode)
+1. Normalize the channel to [0, 1] and threshold at 0.5. If most samples come out low, invert them, since the line idles high.
+2. A frame starts at the first falling edge after at least 100 bit times (459 samples) of high.
+3. For each byte, find the falling edge of its start bit. Read data bits 0 to 6 at their centres, 1.5 to 7.5 bit times after the edge. The stop bit, 9.5 bit times after the edge, must read high.
+4. The next byte's start bit is the first falling edge within 4 bit times after the stop bit's centre.
+5. The frame ID is byte1 + byte2·2^7 + byte3·2^14 + byte4·2^21 + byte5·2^28.
+6. If a byte is missing or a stop bit reads low, the frame is dropped.
 
-```text
-1) Read audio (wav/mp3) → mono float32 in [-1..1]
-2) Normalize to [0,1]; threshold → binary stream (0/1)
+In the CSV, `start_sample` is the falling edge of the frame's first start bit and `end_sample` is the end of its last stop bit (exclusive). Every site goes through the same decoder; the site presets only affect the old decoder.
 
-3) Global flip (reverse entire binary stream):
-   Rationale: scanning forward on the flipped stream is equivalent to
-   scanning backward on the original and makes detecting block starts easy.
+## Why the old decoder misread frames
 
-4) Scan the flipped stream:
-   while i + W <= N:
-     if stream[i] == 0:
-        win = stream[i : i + W]
-        if flip_window: win = reverse(win)
+The old decoder, `decode_by_block`, finds the last low sample of each frame and reads all 35 bits at fixed offsets counted back from it. Its offsets assume each byte starts 47 samples after the one before. In the recordings that spacing is 46 to 48 samples, so a tap drifts further from its bit the further it sits from the end of the frame. Byte 1 bit 0 sits furthest from the end.
 
-        # Sample 5 anchors × 7 taps each
-        # Interpret taps MSB→LSB to get 5 values in [0..127]
-        # Concatenate b5‖b4‖b3‖b2‖b1 → one 35-bit frame ID
+Byte 1 bit 0 covers samples 4.1 to 8.7 after the frame's first falling edge. In the lounge and clinic, the old decoder reads it at sample 5, right at the start of the bit. Sleep-room frames are 1 sample shorter (usually 226 samples from first start bit to last low sample, against 227 elsewhere), so there it reads sample 4, which is still the start bit.
 
-        record (ID, start=i, end=i+W)
-        i += stride
-     else:
-        i += 1
+We ran both decoders on 60 s from the middle of 3 or 4 recordings per room, all from 2026:
 
-5) Map ranges back to original timeline and reverse the list of IDs/ranges
-   so outputs are chronological.
-
-6) Write CSV: serial,start_sample,end_sample
-```
-
----
-
-## Visual tour: from raw wave to 35-bit IDs
-
-> The figures below are produced by `scripts/tools/make_serial_plots.py` and saved under  
-> `../../assets/serial/`.
-
-### 1) Raw serial audio (overview)
-Short “bursty” plateaus carry the embedded bits.
-
-![Raw serial audio (overview)](../../assets/serial/step01_raw.png)
-
-### 2) From wave to binary
-Normalize to `[0,1]` and pick a threshold (default `0.5`):
-
-![Normalized to [0,1] with threshold](../../assets/serial/step02_normalized.png)
-
-Then binarize to get the decoder’s 0/1 stream (original, pre-flip):
-
-![Binarized stream (original, pre-flip)](../../assets/serial/step03_binary_preflip.png)
-
-### 3) Global flip (why & effect)
-We reverse the **entire** 0/1 stream so that the **first `0`** we see while scanning forward corresponds to a **start-of-block** (equivalently: scanning backward on the original and firing on 1→0 drops).
-
-![Binarized scan stream](../../assets/serial/step04_binary_scanstream.png)
-
-### 4) Window selection on the scanning stream
-Take windows of length **`W`** (site-specific; for **nbu_lounge** we use **231**) and hop by **`stride ≈ 1100`**.
-
-![Window scan on scan-stream](../../assets/serial/step05_scanstream_windows.png)
-
-### 5) Same windows mapped back to original time
-For intuition, the same windows (starts/ends) shown on the original (pre-flip) axis:
-
-![Windows on original axis](../../assets/serial/step06_original_windows.png)
-
-### 6) Zoom one decoded block (original time)
-Zoom around a specific chronological block (by index), shading the exact sampling window:
-
-![Zoom raw (original time)](../../assets/serial/step07_zoom_raw.png)
-
-Zoomed binary view of the same region:
-
-![Zoom binary (original time)](../../assets/serial/step08_zoom_binary.png)
-
-### 7) Inside the window: anchors, taps, and bit order
-The actual window used for sampling (after optional per-window flip to guarantee MSB→LSB).  
-We annotate **5 groups** (anchors) × **7 taps** each (dots), labeling **G1 (MSB)** through **G5 (LSB)** and listing the computed 7-bit byte values plus the concatenated **35-bit ID**. The bits are sampled based on empirical anchor points and offsets (counting backwards). Across NBU sleep room, NBU lounge, and Jamail, we use `anchors=[6, 53, 100, 147, 194]` and `offsets=[4, 9, 14, 19, 23, 28, 33, 37]` but we only sample the first 7 bits.
-
-![Window with anchors/taps and bit annotations](../../assets/serial/step09_window_taps.png)
-
----
-
-## MSB vs LSB — how bits become numbers
-
-- **MSB (Most Significant Bit)**: left-most bit (largest weight).  
-- **LSB (Least Significant Bit)**: right-most bit (smallest weight).
-
-Example 7-bit pattern (MSB→LSB): `1 0 1 1 0 0 1`  
-Value = `1·2^6 + 0·2^5 + 1·2^4 + 1·2^3 + 0·2^2 + 0·2^1 + 1·2^0 = 89`.
-
-The decoder explicitly orders taps MSB→LSB.
-
----
-
-## Preset + constants for `nbu_lounge` (empirical)
-
-| Parameter | Meaning | Value / Note |
+| Room | Old decoder: frames that count up by 1 | UART decoder |
 |---|---|---|
-| `site` | Preset selection | `nbu_lounge` |
-| `W` | **Sampling window length** | **231** |
-| `stride` | Hop between starts | **≈ 1100** |
-| Anchors (1-based) | Fixed positions inside the window | `[6, 53, 100, 147, 194]` |
-| Tap offsets (1-based) | 8 documented; we use first **7** | `[4, 9, 14, 19, 23, 28, 33, 37]` |
-| `flip_signal` | Reverse entire stream before scan? | **True** (so “first 0” is start) |
-| `flip_window` | Reverse each window before taps? | **True** (guarantee MSB→LSB) |
-| `threshold` | Binarization threshold in `[0,1]` | **0.5** typical (try 0.4–0.6) |
+| NBU sleep (ch 03) | 33–47% | 100% |
+| NBU lounge (ch 05) | 87–99% | 100% |
+| Clinic research room (ch 03) | 57–85% | 100% |
+| Clinic programming room (ch 03) | 77–98% | 100% |
 
----
+We also compared the two decoders frame by frame on one recording per room. Almost every frame the old decoder got wrong had a wrong byte 1, usually bit 0. Some also had a wrong bit 0 in byte 2.
 
-## Appendix: expected images (fresh run)
+Gap filling and filtering after the decode repair or drop many of these misreads, which is probably why synced videos still came out. The audio-loss reports in this section were made with the old decoder.
 
-```
-../../assets/serial/
-  step01_raw.png
-  step02_normalized.png
-  step03_binary_preflip.png
-  step04_binary_scanstream.png
-  step05_scanstream_windows.png
-  step06_original_windows.png
-  step07_zoom_raw.png
-  step08_zoom_binary.png
-  step09_window_taps.png
-```
+## Full-recording test
+
+We decoded every 2026 serial-channel WAV from four patients in full, 1,495 files and 617 hours. One file would not open (libsndfile rejected its header). One NBU stay had no serial on the sleep-room channel at all, so its 50 files gave only noise (about 0.3 frames/s). The table leaves that stay out.
+
+| Room | Files | Hours | Frames | Misread frames | Gaps (frames missing) | Backward steps or jumps of 1000+ |
+|---|---|---|---|---|---|---|
+| NBU sleep | 816 | 355.2 | 37,709,112 | 1 | 314 (6,013) | 17 |
+| NBU lounge | 440 | 185.8 | 19,592,975 | 0 | 2 (19) | 1 |
+| Clinic, flat `audio/` folder | 34 | 9.3 | 985,826 | 0 | 3 (1,049) | 1 |
+| Clinic programming room | 69 | 19.7 | 2,077,905 | 0 | 1 (55) | 1 |
+| Clinic research room | 85 | 26.2 | 2,768,689 | 0 | 1 (108) | 0 |
+| All | 1,444 | 596.3 | 63,134,507 | 1 | 321 (7,244) | 20 |
+
+A misread frame is one whose value is off while the frames on either side count up by 1. A gap is a forward jump of 2 to 999. It means frames are missing from the audio, or the decoder dropped them because a stop bit read low. The decoder dropped 9,678 frames that way, and 8,888 of them came from one sleep-room file whose frames arrive at 22 per second instead of 29.5. That file has not been looked into yet. The last column counts the remaining steps that are not +1.
+
+Decoding all 617 hours took 73 minutes of CPU time, including reading the files.
+
+## The old decoder (`decode_by_block`)
+
+`parse_counts` no longer calls it. It stays in `wavfileparser.py` for comparison, with its parameters in `block_preset` in `scripts/sites.py`. All three sites use the same values.
+
+1. Normalize, threshold at 0.5, and reverse the whole 0/1 stream (`flip_signal`). Scanning forward on the reversed stream, the first 0 is the last low sample of a frame.
+2. Take a window of `W` = 231 samples from there and reverse it back (`flip_window`).
+3. Read 5 bytes × 7 bits at fixed positions in the window: byte anchors `[6, 53, 100, 147, 194]` plus bit offsets `[4, 9, 14, 19, 23, 28, 33]` (1-based; the preset lists an 8th offset, 37, which is not read).
+4. Join the bytes into a 35-bit ID, skip ahead `stride` = 1100 samples, and repeat.
+5. Reverse the IDs and sample ranges back into time order.
+
+The figures below come from a 1-second NBU lounge clip and were made with `scripts/doc_helper/make_serial_plots.py`.
+
+The reversed stream, and the 231-sample windows on it:
+
+![Reversed stream](../../assets/serial/step04_binary_scanstream.png)
+
+![Windows on the reversed stream](../../assets/serial/step05_scanstream_windows.png)
+
+The same windows in time order:
+
+![Windows in time order](../../assets/serial/step06_original_windows.png)
+
+One frame, raw and binarized, with its window shaded:
+
+![One frame, raw](../../assets/serial/step07_zoom_raw.png)
+
+![One frame, binarized](../../assets/serial/step08_zoom_binary.png)
+
+The 35 taps inside one window:
+
+![Taps inside one window](../../assets/serial/step09_window_taps.png)

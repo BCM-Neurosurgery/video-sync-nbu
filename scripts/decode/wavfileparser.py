@@ -18,8 +18,14 @@ from scripts.log.logutils import (
 )
 
 """
-Clean, MATLAB-style block decoder for frame IDs embedded in audio.
+Decoder for frame IDs embedded in audio.
 Supports WAV (strict mono) and MP3 (via pydub+ffmpeg). Exports decoded serials to CSV.
+
+The sync channel carries a 9600-baud UART signal: 5 bytes per video frame.
+`parse_counts` uses `decode_uart`, which times every byte from its own start
+bit. The older `decode_by_block` (MATLAB port) samples at fixed offsets from
+the end of each frame and misreads many frames; see
+docs/nbu/understanding_audio/decoding_serial.md.
 
 Usage
 -----
@@ -74,6 +80,14 @@ BLOCK_PRESETS: Dict[str, Dict[str, object]] = {
     site: cfg["block_preset"] for site, cfg in SITE_CONFIGS.items()
 }
 
+# ---- UART framing of the sync serial (used by decode_uart) ----
+UART_BAUD = 9600
+UART_BYTES_PER_FRAME = 5
+# Idle time before a frame's first start bit. Frames are ~33 ms apart and a
+# frame lasts ~5 ms, so the idle gap is ~280 bit times; inside a frame the line
+# is never high for more than 9 bit times.
+UART_IDLE_MIN_BITS = 100
+
 
 @dataclass
 class DecodeStats:
@@ -85,7 +99,7 @@ class DecodeStats:
 
 
 class WavSerialDecoder:
-    """Decode frame IDs from mono audio (WAV or MP3) using a fixed-window, MATLAB-style sampler.
+    """Decode frame IDs from mono audio (WAV or MP3) by reading the sync channel as UART.
 
     File handling
     -------------
@@ -311,7 +325,10 @@ class WavSerialDecoder:
         site: str = "jamail",
         threshold: float = 0.5,
     ) -> Tuple[List[int], DecodeStats]:
-        """Decode frame IDs with the MATLAB block method.
+        """Decode frame IDs with the MATLAB block method (old; kept for comparison).
+
+        It reads byte 1 at taps that sit on or before the bit edges, so it misreads
+        many frames. Use `decode_uart`.
 
         Steps:
           1) Normalize audio to [0,1]; binarize at `threshold`.
@@ -374,12 +391,95 @@ class WavSerialDecoder:
         )
         return frames, stats
 
+    # ---------------------- UART decoder ----------------------
+    def decode_uart(
+        self, threshold: float = 0.5, baud: int = UART_BAUD
+    ) -> Tuple[List[int], DecodeStats]:
+        """Decode frame IDs by reading the sync channel as a UART line.
+
+        The sync box sends one frame ID per video frame as 5 bytes of 9600-baud
+        serial (8N1, idle high). Each byte uses its low 7 bits; byte 1 holds the
+        lowest 7 bits of the ID. At 44.1 kHz one bit lasts about 4.59 samples.
+
+        For each byte this finds the start bit's falling edge and reads the 7 data
+        bits at their centres, so every byte is timed from its own edge. A frame
+        starts at the first falling edge after at least UART_IDLE_MIN_BITS of idle.
+        A frame is dropped if a byte is missing or a stop bit reads low.
+
+        `self.frame_ranges` gets (first start-bit sample, end of the last stop
+        bit) per frame, end exclusive.
+        """
+        sig01 = self._normalize01(self.audio)
+        if sig01 is None:
+            self.frame_ranges = []
+            return [], DecodeStats(0, 0, False, 0, 0)
+        bits = self._binarize(sig01, threshold)
+        # The line idles high, so most samples are 1. If not, the channel is inverted.
+        inverted = bool(bits.mean() < 0.5)
+        if inverted:
+            bits = 1 - bits
+
+        n = bits.size
+        T = self.sample_rate / float(baud)  # samples per bit
+        step = np.diff(bits.astype(np.int8))
+        falls = np.flatnonzero(step == -1) + 1  # first low sample of each low run
+        rises = np.flatnonzero(step == 1) + 1  # first high sample of each high run
+        if falls.size == 0:
+            self.frame_ranges = []
+            return [], DecodeStats(0, 0, inverted, 0, 0)
+
+        # Length of the high run before each falling edge. Before the first rise,
+        # count from the start of the file.
+        k = np.searchsorted(rises, falls) - 1
+        prev_rise = np.where(k >= 0, rises[np.clip(k, 0, None)], 0)
+        frame_starts = falls[(falls - prev_rise) >= UART_IDLE_MIN_BITS * T]
+
+        cur = frame_starts.astype(np.int64)  # start-bit edge of the current byte
+        ok = np.ones(cur.size, dtype=bool)
+        values = np.zeros(cur.size, dtype=np.int64)
+        data_offsets = -0.5 + (1.5 + np.arange(7)) * T  # centres of data bits 0..6
+        stop_offset = int(round(-0.5 + 9.5 * T))  # centre of the stop bit
+        weights = (1 << np.arange(7)).astype(np.int64)  # bits arrive LSB first
+        for b in range(UART_BYTES_PER_FRAME):
+            if b > 0:
+                # The next start bit begins right after this byte's stop bit,
+                # possibly after a short idle gap.
+                search_from = cur + int(np.ceil(9.5 * T))
+                pos = np.searchsorted(falls, search_from)
+                found = pos < falls.size
+                nxt = falls[np.minimum(pos, falls.size - 1)]
+                ok &= found & (nxt - search_from <= 4 * T)
+                cur = np.where(ok, nxt, cur)
+            ok &= cur + stop_offset < n
+            safe = np.where(ok, cur, 0)
+            taps = np.rint(safe[:, None] + data_offsets[None, :]).astype(np.int64)
+            ok &= bits[safe + stop_offset] == 1
+            values |= (bits[taps].astype(np.int64) @ weights) << (7 * b)
+
+        frame_end = cur + int(round(10 * T))
+        frames = values[ok].tolist()
+        self.frame_ranges = list(
+            zip(frame_starts[ok].tolist(), frame_end[ok].tolist())
+        )
+        stats = DecodeStats(
+            bytes_total=len(frames) * UART_BYTES_PER_FRAME,
+            starts_total=int(frame_starts.size),
+            flips=inverted,
+            best_offset=0,
+            monotonic_span=self._longest_plus_one_span(frames),
+        )
+        return frames, stats
+
     # ---------------------- High-level API ----------------------
     def parse_counts(
         self, site: str = "jamail", threshold: float = 0.5
     ) -> Tuple[List[int], DecodeStats]:
-        """Decode with MATLAB-style block method only."""
-        return self.decode_by_block(site=site, threshold=threshold)
+        """Decode frame IDs with the UART decoder.
+
+        `site` is kept for callers. The UART decoder reads every site the same way.
+        `decode_by_block` (the fixed-offset MATLAB port) stays for comparison only.
+        """
+        return self.decode_uart(threshold=threshold)
 
     def save_counts_csv(
         self,

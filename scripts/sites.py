@@ -13,7 +13,9 @@ from typing import Dict, Any
 # ---------------------------------------------------------------------------
 # Each site maps to:
 #   serial_channel : int — which audio channel carries serial data
-#   block_preset   : dict — decoder parameters (from lab MATLAB calibration)
+#   block_preset   : dict — parameters for the old fixed-offset decoder
+#                    (decode_by_block, from lab MATLAB calibration). The UART
+#                    decoder that parse_counts uses does not read them.
 
 SITE_CONFIGS: Dict[str, Dict[str, Any]] = {
     "jamail": {
